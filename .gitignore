@@ -1,8 +1,13 @@
 # Virtual Environment
 .venv/
+.venv-1/
 env/
 venv/
 ENV/
+
+# Node & Frontend
+node_modules/
+frontend/node_modules/
 
 # Python Cache & Bytecode
 __pycache__/
@@ -14,6 +19,13 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Local uploaded documents & user data
+documents/*
+!documents/.gitkeep
+
+# Temporary test checkpoints
+checkpoints/*_test/
 
 # IDE / OS Files
 .vscode/

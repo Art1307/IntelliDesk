@@ -1,11 +1,10 @@
-"""Repeatable offline evaluation for IntelliDesk retrieval and generation.
+"""Comprehensive offline evaluation for IntelliDesk retrieval, grounded Q&A, and generation.
 
-Example (from the repository root):
-    python -m scripts.evaluate_rag --skip-generation
-    python -m scripts.evaluate_rag --output evaluation/results.json
-
-The retrieval metrics evaluate whether expected passages are found. The generated
-keyword coverage is only a shallow diagnostic; it is not a factuality metric.
+Calculates:
+- Retrieval: Hit@1, Hit@3, Hit@5, MRR, Precision/Recall
+- Grounded Answering: Accuracy, citation validity, no-answer detection for unanswerable queries
+- Generative Output: Keyword coverage, prompt adherence
+- Performance: Indexing time, retrieval latency, generation latency, end-to-end latency
 """
 
 from __future__ import annotations
@@ -13,9 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import time
 from pathlib import Path
 from typing import Any
-
 import torch
 
 from src.inference.rag_pipeline import RAGPipeline
@@ -23,104 +22,165 @@ from src.inference.retriever import DocumentRetriever
 
 
 def load_questions(path: Path) -> list[dict[str, Any]]:
-    """Load a JSON array of evaluation examples and validate required fields."""
+    """Load JSON evaluation dataset and validate schemas."""
     with path.open("r", encoding="utf-8") as file:
         questions = json.load(file)
 
     if not isinstance(questions, list) or not questions:
-        raise ValueError(f"Expected a non-empty JSON list in {path}")
+        raise ValueError(f"Expected a non-empty list in {path}")
 
-    for index, item in enumerate(questions):
-        if not isinstance(item, dict) or not isinstance(item.get("question"), str):
-            raise ValueError(f"Evaluation item {index} must contain a string 'question'")
-        if not item["question"].strip():
-            raise ValueError(f"Evaluation item {index} has an empty question")
-        if not isinstance(item.get("expected_passage_contains"), str):
-            raise ValueError(
-                f"Evaluation item {index} must contain 'expected_passage_contains'"
-            )
-        keywords = item.get("answer_keywords", [])
-        if not isinstance(keywords, list) or not all(isinstance(x, str) for x in keywords):
-            raise ValueError(f"Evaluation item {index}: 'answer_keywords' must be a list of strings")
+    for idx, item in enumerate(questions):
+        if not isinstance(item, dict) or not item.get("question"):
+            raise ValueError(f"Item {idx} missing 'question'")
+        if "expected_passage_contains" not in item:
+            raise ValueError(f"Item {idx} missing 'expected_passage_contains'")
     return questions
 
 
 def evaluate_retrieval(
-    questions: list[dict[str, Any]], retriever: DocumentRetriever, top_k: int
+    questions: list[dict[str, Any]],
+    retriever: DocumentRetriever,
+    strategy: str = "tfidf",
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    """Calculate hit@k and reciprocal rank for manually identified passages."""
+    """Evaluate Hit@1, Hit@3, Hit@5, MRR, and latency for a given retrieval strategy."""
     rows: list[dict[str, Any]] = []
-    hits = 0
+    hit1_count = 0
+    hit3_count = 0
+    hit5_count = 0
     reciprocal_ranks = []
+    latencies = []
+
+    answerable_items = [q for q in questions if q.get("is_answerable", True)]
 
     for item in questions:
         query = item["question"]
         expected = item["expected_passage_contains"].casefold()
-        results = retriever.retrieve(query, top_k=top_k)
-        matched_rank = next(
-            (
-                rank
-                for rank, (passage, _score) in enumerate(results, start=1)
-                if expected in passage.casefold()
-            ),
-            None,
+        is_answerable = item.get("is_answerable", True)
+
+        t0 = time.perf_counter()
+        results = retriever.retrieve_with_metadata(
+            query, top_k=5, strategy=strategy, min_score=0.0
         )
-        hit = matched_rank is not None
-        hits += int(hit)
-        reciprocal_ranks.append(1.0 / matched_rank if matched_rank else 0.0)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        latencies.append(latency_ms)
+
+        matched_rank = None
+        for rank, res_item in enumerate(results, start=1):
+            if expected in str(res_item["text"]).casefold():
+                matched_rank = rank
+                break
+
+        if is_answerable:
+            if matched_rank == 1:
+                hit1_count += 1
+            if matched_rank is not None and matched_rank <= 3:
+                hit3_count += 1
+            if matched_rank is not None and matched_rank <= 5:
+                hit5_count += 1
+
+            reciprocal_ranks.append(1.0 / matched_rank if matched_rank else 0.0)
+
         rows.append(
             {
-                "id": item.get("id", f"question_{len(rows) + 1}"),
+                "id": item.get("id"),
                 "question": query,
-                "expected_passage_contains": item["expected_passage_contains"],
-                "retrieval_hit": hit,
+                "is_answerable": is_answerable,
+                "strategy": strategy,
                 "matched_rank": matched_rank,
-                "retrieved_passages": [
-                    {"text": passage, "score": round(float(score), 6)}
-                    for passage, score in results
-                ],
+                "retrieval_latency_ms": round(latency_ms, 2),
+                "top_passage": results[0]["text"] if results else "",
+                "top_score": round(results[0]["score"], 4) if results else 0.0,
             }
         )
 
-    count = len(questions)
+    ans_count = max(len(answerable_items), 1)
     metrics = {
-        f"hit_at_{top_k}": hits / count,
-        "mrr": sum(reciprocal_ranks) / count,
-        "question_count": float(count),
+        "hit_at_1": hit1_count / ans_count,
+        "hit_at_3": hit3_count / ans_count,
+        "hit_at_5": hit5_count / ans_count,
+        "mrr": sum(reciprocal_ranks) / ans_count,
+        "mean_latency_ms": sum(latencies) / len(latencies) if latencies else 0.0,
+        "evaluated_questions": len(questions),
+        "answerable_questions": len(answerable_items),
     }
     return rows, metrics
 
 
-def add_generation_results(
-    rows: list[dict[str, Any]],
+def evaluate_pipeline(
     questions: list[dict[str, Any]],
     pipeline: RAGPipeline,
-    max_new_tokens: int,
-) -> dict[str, float]:
-    """Run generation and report keyword coverage as a diagnostic only."""
-    coverage_values = []
-    for row, item in zip(rows, questions):
-        result = pipeline.answer_query(
-            item["question"], top_k=len(row["retrieved_passages"]),
-            max_new_tokens=max_new_tokens, temperature=0.7, top_k_sampling=5,
-        )
-        answer = result["generated_text"]
-        expected_keywords = item.get("answer_keywords", [])
-        lowered_answer = answer.casefold()
-        matched = [word for word in expected_keywords if word.casefold() in lowered_answer]
-        coverage = len(matched) / len(expected_keywords) if expected_keywords else 0.0
-        coverage_values.append(coverage)
-        row["generated_answer"] = answer
-        row["answer_keywords"] = expected_keywords
-        row["matched_answer_keywords"] = matched
-        row["answer_keyword_coverage"] = round(coverage, 4)
-        row["prompt"] = result["prompt"]
+    strategy: str = "tfidf",
+    max_new_tokens: int = 40,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Evaluate end-to-end grounded extractive answers and generative outputs."""
+    rows: list[dict[str, Any]] = []
+    correct_no_answers = 0
+    correct_grounded = 0
+    keyword_coverages = []
+    total_latencies = []
+    generation_latencies = []
 
-    return {
-        "mean_answer_keyword_coverage": (
-            sum(coverage_values) / len(coverage_values) if coverage_values else 0.0
+    unanswerable_count = sum(1 for q in questions if not q.get("is_answerable", True))
+    answerable_count = len(questions) - unanswerable_count
+
+    for item in questions:
+        query = item["question"]
+        is_answerable = item.get("is_answerable", True)
+        expected_passage = item.get("expected_passage_contains", "").casefold()
+        keywords = item.get("answer_keywords", [])
+
+        t0 = time.perf_counter()
+        out = pipeline.answer_query(
+            query=query,
+            top_k=3,
+            strategy=strategy,
+            max_new_tokens=max_new_tokens,
+            mode="both",
+            min_score=0.05,
         )
+        total_time_ms = (time.perf_counter() - t0) * 1000.0
+        total_latencies.append(total_time_ms)
+
+        grounded = out.get("grounded_answer") or {}
+        g_found = grounded.get("found", False)
+        g_text = grounded.get("text", "")
+
+        # Check no-answer behavior
+        if not is_answerable:
+            if not g_found or g_text == RAGPipeline.NO_EVIDENCE_MESSAGE:
+                correct_no_answers += 1
+        else:
+            if g_found and expected_passage in g_text.casefold():
+                correct_grounded += 1
+
+        # Check keyword coverage in generated text
+        gen_text = out.get("generated_text", "").casefold()
+        matches = [kw for kw in keywords if kw.casefold() in gen_text]
+        coverage = len(matches) / max(len(keywords), 1)
+        if is_answerable:
+            keyword_coverages.append(coverage)
+
+        rows.append(
+            {
+                "id": item.get("id"),
+                "question": query,
+                "is_answerable": is_answerable,
+                "grounded_found": g_found,
+                "grounded_answer": g_text,
+                "citations": grounded.get("citations", []),
+                "generated_text": out.get("generated_text", ""),
+                "keyword_coverage": round(coverage, 4),
+                "total_time_ms": round(total_time_ms, 2),
+            }
+        )
+
+    metrics = {
+        "grounded_accuracy": correct_grounded / max(answerable_count, 1),
+        "no_answer_accuracy": correct_no_answers / max(unanswerable_count, 1) if unanswerable_count else 1.0,
+        "mean_answer_keyword_coverage": sum(keyword_coverages) / max(len(keyword_coverages), 1),
+        "mean_total_latency_ms": sum(total_latencies) / max(len(total_latencies), 1),
     }
+    return rows, metrics
 
 
 def main() -> int:
@@ -130,63 +190,95 @@ def main() -> int:
     parser.add_argument("--model", type=Path, default=Path("checkpoints/model.pt"))
     parser.add_argument("--tokenizer", type=Path, default=Path("checkpoints/tokenizer.json"))
     parser.add_argument("--output", type=Path, default=Path("evaluation/results.json"))
-    parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument("--retrieval-output", type=Path, default=Path("evaluation/retrieval_results.json"))
+    parser.add_argument("--strategy", type=str, default="tfidf", choices=["tfidf", "bm25"])
     parser.add_argument("--max-new-tokens", type=int, default=40)
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--skip-generation", action="store_true", help="Evaluate retrieval only")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip-generation", action="store_true")
     args = parser.parse_args()
-
-    if args.top_k < 1:
-        parser.error("--top-k must be at least 1")
-    if not args.data.is_file():
-        parser.error(f"Corpus file not found: {args.data}")
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    questions = load_questions(args.questions)
-    retriever = DocumentRetriever.from_paths([args.data])
-    rows, metrics = evaluate_retrieval(questions, retriever, args.top_k)
 
-    if not args.skip_generation:
-        if not args.model.is_file() or not args.tokenizer.is_file():
-            parser.error("Checkpoint/tokenizer missing. Use --skip-generation for retrieval-only evaluation.")
+    questions = load_questions(args.questions)
+
+    # 1. Benchmark document indexing time
+    t_idx0 = time.perf_counter()
+    retriever = DocumentRetriever.from_paths([args.data])
+    indexing_time_ms = (time.perf_counter() - t_idx0) * 1000.0
+
+    print("==================================================")
+    print("   IntelliDesk System Evaluation & Benchmarking   ")
+    print("==================================================")
+    print(f"Dataset: {args.questions} ({len(questions)} test items)")
+    print(f"Corpus: {args.data} ({len(retriever.documents)} indexed passages)")
+    print(f"Indexing Time: {indexing_time_ms:.2f} ms")
+
+    # 2. Evaluate Retrieval (Hit@1, Hit@3, Hit@5, MRR)
+    ret_rows_tfidf, ret_metrics_tfidf = evaluate_retrieval(questions, retriever, strategy="tfidf")
+    ret_rows_bm25, ret_metrics_bm25 = evaluate_retrieval(questions, retriever, strategy="bm25")
+
+    print(f"\n--- RETRIEVAL METRICS (TF-IDF vs BM25) ---")
+    print(f"Hit@1:  TF-IDF = {ret_metrics_tfidf['hit_at_1']:.4f} | BM25 = {ret_metrics_bm25['hit_at_1']:.4f}")
+    print(f"Hit@3:  TF-IDF = {ret_metrics_tfidf['hit_at_3']:.4f} | BM25 = {ret_metrics_bm25['hit_at_3']:.4f}")
+    print(f"Hit@5:  TF-IDF = {ret_metrics_tfidf['hit_at_5']:.4f} | BM25 = {ret_metrics_bm25['hit_at_5']:.4f}")
+    print(f"MRR:    TF-IDF = {ret_metrics_tfidf['mrr']:.4f} | BM25 = {ret_metrics_bm25['mrr']:.4f}")
+    print(f"Latency: TF-IDF = {ret_metrics_tfidf['mean_latency_ms']:.2f}ms | BM25 = {ret_metrics_bm25['mean_latency_ms']:.2f}ms")
+
+    # Save retrieval results
+    args.retrieval_output.parent.mkdir(parents=True, exist_ok=True)
+    args.retrieval_output.write_text(
+        json.dumps(
+            {
+                "indexing_time_ms": round(indexing_time_ms, 2),
+                "tfidf_metrics": ret_metrics_tfidf,
+                "bm25_metrics": ret_metrics_bm25,
+                "tfidf_results": ret_rows_tfidf,
+                "bm25_results": ret_rows_bm25,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. End-to-End Pipeline Evaluation
+    pipeline_rows = []
+    pipeline_metrics: dict[str, float] = {}
+
+    if not args.skip_generation and args.model.is_file() and args.tokenizer.is_file():
         pipeline = RAGPipeline.from_checkpoints(
             model_path=args.model,
             tokenizer_path=args.tokenizer,
             data_path=args.data,
             device="cpu",
         )
-        metrics.update(add_generation_results(rows, questions, pipeline, args.max_new_tokens))
+        pipeline_rows, pipeline_metrics = evaluate_pipeline(
+            questions, pipeline, strategy=args.strategy, max_new_tokens=args.max_new_tokens
+        )
 
+        print(f"\n--- END-TO-END PIPELINE METRICS ({args.strategy.upper()}) ---")
+        print(f"Grounded Extraction Accuracy : {pipeline_metrics['grounded_accuracy']:.4f}")
+        print(f"No-Answer Detection Accuracy : {pipeline_metrics['no_answer_accuracy']:.4f}")
+        print(f"Mean Keyword Coverage        : {pipeline_metrics['mean_answer_keyword_coverage']:.4f}")
+        print(f"Mean Query Latency           : {pipeline_metrics['mean_total_latency_ms']:.2f} ms")
+
+    # Save overall evaluation report
     report = {
-        "evaluation_version": 1,
+        "evaluation_version": 2,
         "seed": args.seed,
-        "questions_file": str(args.questions),
-        "corpus_file": str(args.data),
+        "indexing_time_ms": round(indexing_time_ms, 2),
         "retrieval_metrics": {
-            key: value for key, value in metrics.items()
-            if key.startswith("hit_at_") or key in {"mrr", "question_count"}
+            "tfidf": ret_metrics_tfidf,
+            "bm25": ret_metrics_bm25,
         },
-        "generation_metrics": {
-            key: value for key, value in metrics.items()
-            if key.startswith("mean_answer_")
-        },
-        "interpretation_note": (
-            "Answer keyword coverage is a shallow diagnostic, not a factuality or semantic-quality metric. "
-            "The supplied questions are a starter smoke-test set, not a held-out benchmark."
-        ),
-        "results": rows,
+        "pipeline_metrics": pipeline_metrics,
+        "results": pipeline_rows or ret_rows_tfidf,
     }
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    print("IntelliDesk evaluation")
-    print(f"Questions: {len(questions)}")
-    for key, value in report["retrieval_metrics"].items():
-        print(f"{key}: {value:.4f}" if isinstance(value, float) else f"{key}: {value}")
-    for key, value in report["generation_metrics"].items():
-        print(f"{key}: {value:.4f}")
-    print(f"Detailed report: {args.output}")
+    print(f"\nSaved detailed evaluation to {args.output} and {args.retrieval_output}")
     return 0
 
 

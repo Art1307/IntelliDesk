@@ -148,32 +148,75 @@ class TransformerLM(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float = 1.2,
     ) -> torch.Tensor:
         """
         Autoregressively generate new tokens given a conditioning prefix prompt.
 
         Args:
-            idx: Conditioning input prompt tokens of shape (batch_size, seq_len).
+            idx: Conditioning input prompt tokens of shape (batch_size, seq_len) or (seq_len,).
             max_new_tokens: Number of tokens to generate.
             temperature: Sampling temperature (1.0 = normal, <1.0 = confident/greedy, >1.0 = creative).
+                         If <= 0.0, performs pure greedy argmax selection.
             top_k: Optional integer to constrain sampling to top-k highest probability tokens.
+            top_p: Optional float in (0, 1) for nucleus (top-p) sampling.
+            repetition_penalty: Discount factor (>1.0) applied to previously generated tokens
+                                to prevent degenerate looping.
 
         Returns:
             idx: Tensor of shape (batch_size, seq_len + max_new_tokens) containing prompt + generated tokens.
         """
         self.eval()
+        if idx.dim() == 1:
+            idx = idx.unsqueeze(0)
+
+        if idx.size(1) == 0:
+            # Fallback to zero token if empty
+            idx = torch.zeros((idx.size(0), 1), dtype=torch.long, device=idx.device)
+
         for _ in range(max_new_tokens):
             # Crop context if sequence length exceeds max_seq_len
             idx_cond = idx if idx.size(1) <= self.max_seq_len else idx[:, -self.max_seq_len :]
 
             # Forward pass to get logits for the last token position
             logits, _ = self(idx_cond)
-            next_token_logits = logits[:, -1, :] / max(temperature, 1e-5)
+            next_token_logits = logits[:, -1, :].clone()
+
+            # Apply repetition penalty to suppress repetitive loops
+            if repetition_penalty > 1.0:
+                for b in range(next_token_logits.size(0)):
+                    for prev_token in set(idx_cond[b].tolist()):
+                        if next_token_logits[b, prev_token] > 0:
+                            next_token_logits[b, prev_token] /= repetition_penalty
+                        else:
+                            next_token_logits[b, prev_token] *= repetition_penalty
+
+            # Greedy decoding when temperature is zero or non-positive
+            if temperature <= 0.0:
+                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+                idx = torch.cat((idx, next_token), dim=1)
+                continue
+
+            # Scale by temperature
+            next_token_logits = next_token_logits / max(temperature, 1e-5)
 
             # Optional Top-K filtering
             if top_k is not None and top_k > 0:
                 v, _ = torch.topk(next_token_logits, min(top_k, next_token_logits.size(-1)))
                 next_token_logits[next_token_logits < v[:, [-1]]] = float("-inf")
+
+            # Optional Top-P (nucleus) filtering
+            if top_p is not None and 0.0 < top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(next_token_logits, descending=True, dim=-1)
+                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                sorted_indices_to_remove = cumulative_probs > top_p
+                # Shift mask right to keep first token above threshold
+                sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                sorted_indices_to_remove[..., 0] = False
+                for b in range(next_token_logits.size(0)):
+                    indices_to_remove = sorted_indices[b][sorted_indices_to_remove[b]]
+                    next_token_logits[b, indices_to_remove] = float("-inf")
 
             # Softmax to obtain probabilities
             probs = F.softmax(next_token_logits, dim=-1)

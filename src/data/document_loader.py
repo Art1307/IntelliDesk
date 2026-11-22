@@ -1,10 +1,12 @@
-"""Offline PDF/TXT loading and passage chunking for IntelliDesk."""
+"""Offline PDF/TXT and source code loading and passage chunking for IntelliDesk."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+
+from src.data.code_parser import CodeParser
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,7 @@ def load_document(
     chunk_size: int = 700,
     overlap: int = 100,
 ) -> list[DocumentChunk]:
-    """Load a UTF-8 TXT or text-based PDF and return chunks with source metadata.
+    """Load a UTF-8 TXT, text-based PDF, or source code file and return chunks with source metadata.
 
     Scanned/image-only PDFs are not OCR'd. If a PDF page has no extractable text,
     it is skipped; a document with no extractable text raises ValueError.
@@ -78,7 +80,7 @@ def load_document(
     chunks: list[DocumentChunk] = []
     source = str(file_path)
 
-    if suffix == ".txt":
+    if suffix in {".txt", ".md"}:
         text = file_path.read_text(encoding="utf-8-sig", errors="replace")
         chunk_index = 0
         # Keep line boundaries as passage boundaries so unrelated topics do not
@@ -115,9 +117,22 @@ def load_document(
                         chunk_index=local_index,
                     )
                 )
+    elif CodeParser.is_supported(file_path):
+        code_chunks = CodeParser.chunk_source_file(file_path)
+        for i, c_chunk in enumerate(code_chunks):
+            # Combine summary and code for rich retrieval matching
+            passage_text = f"{c_chunk.summary}\n{c_chunk.code}"
+            chunks.append(
+                DocumentChunk(
+                    text=passage_text,
+                    source=source,
+                    chunk_index=i,
+                    line_number=c_chunk.start_line,
+                )
+            )
     else:
         raise ValueError(
-            f"Unsupported document type '{suffix}'. IntelliDesk currently supports .txt and .pdf."
+            f"Unsupported document type '{suffix}'. IntelliDesk currently supports .txt and .pdf, as well as code files (.py, .java, .cpp, .c, .js, .ts)."
         )
 
     if not chunks:
@@ -133,19 +148,20 @@ def load_documents(
     overlap: int = 100,
 ) -> list[DocumentChunk]:
     """Load multiple files or all supported files in supplied directories."""
+    supported_exts = {".txt", ".pdf", ".py", ".java", ".cpp", ".hpp", ".cc", ".c", ".h", ".js", ".ts", ".md"}
     resolved_files: list[Path] = []
     for raw_path in paths:
         path = Path(raw_path).expanduser()
         if path.is_dir():
             resolved_files.extend(
                 item for item in sorted(path.rglob("*"))
-                if item.is_file() and item.suffix.lower() in {".txt", ".pdf"}
+                if item.is_file() and item.suffix.lower() in supported_exts
             )
         else:
             resolved_files.append(path)
 
     if not resolved_files:
-        raise ValueError("No PDF or TXT documents were found.")
+        raise ValueError("No PDF, TXT, or code documents were found.")
 
     all_chunks: list[DocumentChunk] = []
     failures: list[str] = []
